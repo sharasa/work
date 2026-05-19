@@ -1,0 +1,231 @@
+!pip install openpyxl lxml
+
+import os
+import zipfile
+import pandas as pd
+from openpyxl import load_workbook
+from google.colab import files
+
+# Upload ZIP file
+uploaded = files.upload()
+zip_filename = list(uploaded.keys())[0]
+
+# Extract ZIP
+extract_folder = "extracted_files"
+os.makedirs(extract_folder, exist_ok=True)
+
+with zipfile.ZipFile(zip_filename, "r") as zip_ref:
+    zip_ref.extractall(extract_folder)
+
+results = []
+
+def clean_text(value):
+    if value is None:
+        return ""
+    return str(value).replace("\xa0", " ").strip()
+
+def is_struck(cell):
+    try:
+        return bool(cell.font and cell.font.strike)
+    except:
+        return False
+
+def find_header_row(ws):
+
+    for row_num in range(1, min(ws.max_row, 30) + 1):
+
+        row_text = " ".join(
+            clean_text(
+                ws.cell(row=row_num, column=col).value
+            ).lower()
+            for col in range(1, min(ws.max_column, 120) + 1)
+        )
+
+        if (
+            "integration" in row_text
+            or "edge system" in row_text
+        ):
+            return row_num
+
+    return 1
+
+for root, dirs, files_in_dir in os.walk(extract_folder):
+
+    for filename in files_in_dir:
+
+        if not filename.endswith((".xlsx", ".xlsm")):
+            continue
+
+        if filename.startswith("~$"):
+            continue
+
+        full_path = os.path.join(root, filename)
+
+        print(f"Processing: {filename}")
+
+        try:
+
+            wb = load_workbook(
+                full_path,
+                data_only=True,
+                read_only=False,
+                keep_links=False
+            )
+
+            for sheet_name in wb.sheetnames:
+
+                ws = wb[sheet_name]
+
+                header_row = find_header_row(ws)
+
+                headers = {}
+
+                for cell in ws[header_row]:
+
+                    header_text = clean_text(cell.value)
+
+                    if header_text:
+
+                        headers[header_text.lower()] = {
+                            "name": header_text,
+                            "col": cell.column
+                        }
+
+                integration_col = None
+                date_col = None
+                case_col = None
+
+                for header, info in headers.items():
+
+                    if (
+                        "integration" in header
+                        or "edge system" in header
+                    ):
+                        integration_col = info["col"]
+
+                    if (
+                        "date of execution" in header
+                        or "dates of execution" in header
+                        or "execution date" in header
+                    ):
+                        date_col = info["col"]
+
+                    if (
+                        "case" in header
+                        and "id" in header
+                    ):
+                        case_col = info["col"]
+
+                # Skip sheets without Integration column
+                if not integration_col:
+                    continue
+
+                # Fill-down trackers
+                last_test_case_id = ""
+                last_execution_date = ""
+
+                for row_num in range(
+                    header_row + 1,
+                    ws.max_row + 1
+                ):
+
+                    # TEST CASE ID FILL DOWN
+                    test_case_id = ""
+
+                    if case_col:
+
+                        test_case_cell = ws.cell(
+                            row=row_num,
+                            column=case_col
+                        )
+
+                        raw_test_case_id = clean_text(
+                            test_case_cell.value
+                        )
+
+                        if raw_test_case_id:
+                            last_test_case_id = raw_test_case_id
+
+                        test_case_id = last_test_case_id
+
+                    # DATE OF EXECUTION FILL DOWN
+                    execution_date = ""
+
+                    if date_col:
+
+                        execution_date_cell = ws.cell(
+                            row=row_num,
+                            column=date_col
+                        )
+
+                        raw_execution_date = clean_text(
+                            execution_date_cell.value
+                        )
+
+                        if raw_execution_date:
+                            last_execution_date = raw_execution_date
+
+                        execution_date = last_execution_date
+
+                    # DO NOT FILL DOWN INTEGRATION
+                    integration_cell = ws.cell(
+                        row=row_num,
+                        column=integration_col
+                    )
+
+                    integration_value = clean_text(
+                        integration_cell.value
+                    )
+
+                    # Skip rows with no integration
+                    if not integration_value:
+                        continue
+
+                    results.append({
+                        "Source File": filename,
+                        "Sheet Name": sheet_name,
+                        "Source Row": row_num,
+                        "Test Case ID": test_case_id,
+                        "Date of Execution": execution_date,
+                        "Integration System": integration_value,
+                        "Integration Has Strikethrough":
+                            "Yes" if is_struck(integration_cell)
+                            else "No"
+                    })
+
+            wb.close()
+
+        except Exception as e:
+
+            print(f"Skipped {filename}: {e}")
+
+# Create dataframe
+df = pd.DataFrame(results)
+
+# Remove exact duplicates
+df = df.drop_duplicates()
+
+# Export output
+output_file = (
+    "combined_raw_data_with_filldown.xlsx"
+)
+
+with pd.ExcelWriter(
+    output_file,
+    engine="openpyxl"
+) as writer:
+
+    df.to_excel(
+        writer,
+        index=False,
+        sheet_name="Combined Raw Data"
+    )
+
+    ws = writer.sheets["Combined Raw Data"]
+
+    ws.auto_filter.ref = ws.dimensions
+    ws.freeze_panes = "A2"
+
+print(f"\nDone. Rows extracted: {len(df)}")
+
+files.download(output_file)
